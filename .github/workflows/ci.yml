@@ -29,6 +29,7 @@ jobs:
       - run: yarn install --frozen-lockfile
       - run: yarn check
       - run: yarn build
+      - run: yarn test
 
       - uses: docker/setup-buildx-action@v3
 

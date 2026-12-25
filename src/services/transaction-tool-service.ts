@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 
 import { DatabaseContext, type TransactionQuery } from "../db/database.js";
 import type { Account, Tag, TagRef, Transaction, TransactionFilters } from "../types.js";
-import { deepMerge } from "../utils.js";
+import { deepMerge, isIsoDate } from "../utils.js";
 import { SimplifiClient } from "../simplifi/client.js";
 import { SyncService } from "../sync/sync-service.js";
 import { ReferenceDataService } from "./reference-data-service.js";
@@ -40,18 +40,19 @@ export class TransactionToolService {
   ) {}
 
   public async listTransactions(input: ListTransactionsInput): Promise<Record<string, unknown>> {
-    await this.maybeRefresh(input.refresh ?? false);
+    const warning = await this.refreshForRead(input.refresh);
 
     const page = this.db.listTransactions(this.toQuery(input));
     return {
       total: page.total,
       nextCursor: page.nextCursor,
       items: await this.withAccountNames(page.items),
+      ...warning,
     };
   }
 
   public async searchTransactions(input: SearchTransactionsInput): Promise<Record<string, unknown>> {
-    await this.maybeRefresh(input.refresh ?? false);
+    const warning = await this.refreshForRead(input.refresh);
 
     const page = this.db.searchTransactions({
       ...this.toQuery(input),
@@ -62,11 +63,12 @@ export class TransactionToolService {
       total: page.total,
       nextCursor: page.nextCursor,
       items: await this.withAccountNames(page.items),
+      ...warning,
     };
   }
 
   public async getTransaction(input: GetTransactionInput): Promise<Record<string, unknown>> {
-    await this.syncService.ensureFresh(this.maxStaleMs);
+    const warning = await this.refreshForRead();
 
     let transaction = this.db.getTransactionById(input.transactionId);
     if (!transaction && (input.refreshOnMiss ?? true)) {
@@ -78,7 +80,7 @@ export class TransactionToolService {
       throw new Error(`Transaction ${input.transactionId} not found in cache`);
     }
 
-    return { transaction: (await this.withAccountNames([transaction]))[0] };
+    return { transaction: (await this.withAccountNames([transaction]))[0], ...warning };
   }
 
   public async updateTransaction(input: UpdateTransactionInput): Promise<Record<string, unknown>> {
@@ -117,20 +119,14 @@ export class TransactionToolService {
     memo?: string;
     categoryId?: string;
   }): Promise<Record<string, unknown>> {
-    if (!/^\d{4}-\d{2}-\d{2}$/.test(input.date)) {
-      throw new Error("date must be in YYYY-MM-DD format");
+    if (!isIsoDate(input.date)) {
+      throw new Error("date must be a real date in YYYY-MM-DD format");
     }
 
     const accounts = await this.loadAccounts();
     if (!accounts.some((a) => a.id === input.accountId)) {
       throw new Error(`Account ${input.accountId} not found; use list_accounts to find a valid account id`);
     }
-
-    // Borrow source/state/matchState/type conventions from an existing transaction in the
-    // same account (preferring the same sign), since the API requires them.
-    await this.syncService.ensureFresh(this.maxStaleMs);
-    const recent = this.db.listTransactions({ limit: 50, accountId: input.accountId }).items;
-    const template = recent.find((t) => Math.sign(t.amount ?? 0) === Math.sign(input.amount)) ?? recent[0];
 
     const clientId = randomUUID();
     const transaction: Transaction = {
@@ -142,10 +138,11 @@ export class TransactionToolService {
       amount: input.amount,
       memo: input.memo ?? "",
       coa: input.categoryId ? { type: "CATEGORY", id: input.categoryId } : { type: "UNCATEGORIZED", id: "0" },
-      source: template?.source ?? "MANUAL",
-      state: template?.state ?? "CLEARED",
-      matchState: template?.matchState ?? "NOT_MATCHED",
-      type: template?.type ?? (input.amount < 0 ? "DEBIT" : "CREDIT"),
+      // Values Simplifi itself uses for manually entered transactions.
+      source: "USER_ENTERED",
+      state: "CLEARED",
+      matchState: "NOT_MATCHED",
+      type: "CASH_FLOW",
       tags: [],
       isDeleted: false,
     };
@@ -200,22 +197,19 @@ export class TransactionToolService {
     return this.db.listAccounts({}).filter((a) => !a.isDeleted);
   }
 
-  // Account payloads are only partially documented, so balance/as-of are picked
-  // from the first populated candidate field; the full payload is available via get_account.
+  // Connected accounts report `onlineBalance` (from the bank); manual ones only have
+  // `currentBalanceAsOf`, which despite its name is an amount, dated by `currentBalanceAsOfOn`.
+  // `balanceAsOf`/`balanceAsOfOn` are always 0/1970-01-01 in practice, so they are ignored.
   private summarizeAccount(account: Account): Record<string, unknown> {
-    const pick = (keys: string[]): unknown => {
-      for (const key of keys) {
-        const value = account[key];
-        if (value !== undefined && value !== null) return value;
-      }
-      return undefined;
-    };
+    const isOnline = typeof account.onlineBalance === "number";
     return {
       id: account.id,
       name: account.name,
       type: account.type,
-      balance: pick(["currentBalance", "balance", "currentBal", "availableBalance"]),
-      balanceAsOf: pick(["balanceAsOf", "currentBalanceAsOf", "balanceUpdatedAt", "lastUpdatedAt", "modifiedAt"]),
+      balance: isOnline ? account.onlineBalance : account.currentBalanceAsOf,
+      balanceAsOf: isOnline ? account.onlineBalanceAt : account.currentBalanceAsOfOn,
+      currency: account.currency,
+      ...(account.isClosed ? { isClosed: true } : {}),
     };
   }
 
@@ -229,20 +223,21 @@ export class TransactionToolService {
   }
 
   public async listUncategorizedTransactions(input: ListTransactionsInput): Promise<Record<string, unknown>> {
-    await this.maybeRefresh(input.refresh ?? false);
+    const warning = await this.refreshForRead(input.refresh);
 
     const page = this.db.listUncategorizedTransactions(this.toQuery(input));
     return {
       total: page.total,
       nextCursor: page.nextCursor,
       items: await this.withAccountNames(page.items),
+      ...warning,
     };
   }
 
   public async searchMerchants(input: { query: string; limit?: number; includeDeleted?: boolean }): Promise<Record<string, unknown>> {
-    await this.syncService.ensureFresh(this.maxStaleMs);
+    const warning = await this.refreshForRead();
     const merchants = this.db.searchMerchants({ q: input.query, limit: input.limit, includeDeleted: input.includeDeleted });
-    return { merchants };
+    return { merchants, ...warning };
   }
 
   public async listCategories(input?: { refresh?: boolean; limit?: number }): Promise<Record<string, unknown>> {
@@ -275,13 +270,9 @@ export class TransactionToolService {
   }
 
   public async listAccounts(input?: { refresh?: boolean; limit?: number }): Promise<Record<string, unknown>> {
-    if (input?.refresh) {
-      await this.referenceDataService.syncAccounts();
-    } else {
-      await this.referenceDataService.ensureAccountsFresh(this.maxStaleMs);
-    }
-
-    const accounts = this.db.listAccounts({ limit: input?.limit }).map((a) => this.summarizeAccount(a));
+    const accounts = (await this.loadAccounts(input?.refresh))
+      .slice(0, input?.limit)
+      .map((a) => this.summarizeAccount(a));
     return { accounts };
   }
 
@@ -315,16 +306,8 @@ export class TransactionToolService {
       throw new Error(`Transaction ${input.transactionId} not found in cache`);
     }
 
-    const knownTags = this.db.listTags({});
-    const tagMap = new Map<string, Tag>(knownTags.map((t) => [t.id!, t]));
-
     const existingIds = new Set((current.tags ?? []).map((t: TagRef) => t.id));
-    const newTagRefs: TagRef[] = input.tagIds
-      .filter((id) => !existingIds.has(id))
-      .map((id) => {
-        const tag = tagMap.get(id);
-        return tag ? { id: tag.id!, name: tag.name } : { id };
-      });
+    const newTagRefs = await this.resolveTagRefs(input.tagIds.filter((id) => !existingIds.has(id)));
 
     return this.updateTransaction({
       transactionId: input.transactionId,
@@ -350,20 +333,32 @@ export class TransactionToolService {
   }
 
   public async setTransactionTags(input: { transactionId: string; tagIds: string[] }): Promise<Record<string, unknown>> {
-    await this.referenceDataService.ensureTagsFresh(this.maxStaleMs);
-
-    const knownTags = this.db.listTags({});
-    const tagMap = new Map<string, Tag>(knownTags.map((t) => [t.id!, t]));
-
-    const tagRefs: TagRef[] = input.tagIds.map((id) => {
-      const tag = tagMap.get(id);
-      return tag ? { id: tag.id!, name: tag.name } : { id };
-    });
+    const tagRefs = await this.resolveTagRefs(input.tagIds);
 
     return this.updateTransaction({
       transactionId: input.transactionId,
       patch: { tags: tagRefs },
     });
+  }
+
+  /** Look up tag names for ids, re-syncing once before rejecting ids that do not exist. */
+  private async resolveTagRefs(tagIds: string[]): Promise<TagRef[]> {
+    const ids = [...new Set(tagIds)];
+    if (ids.length === 0) return [];
+
+    const loadTags = () => new Map<string, Tag>(this.db.listTags({}).map((t) => [t.id!, t]));
+    await this.referenceDataService.ensureTagsFresh(this.maxStaleMs);
+    let tags = loadTags();
+    if (ids.some((id) => !tags.has(id))) {
+      await this.referenceDataService.syncTags();
+      tags = loadTags();
+    }
+
+    const unknown = ids.filter((id) => !tags.has(id));
+    if (unknown.length > 0) {
+      throw new Error(`Unknown tag id(s): ${unknown.join(", ")}; use list_tags to find valid ids`);
+    }
+    return ids.map((id) => ({ id, name: tags.get(id)!.name }));
   }
 
   public async setTransactionMemo(input: { transactionId: string; memo: string }): Promise<Record<string, unknown>> {
@@ -376,7 +371,7 @@ export class TransactionToolService {
   public async listTransactionsByTag(
     input: { tagId?: string; tagName?: string } & ListTransactionsInput,
   ): Promise<Record<string, unknown>> {
-    await this.maybeRefresh(input.refresh ?? false);
+    const warning = await this.refreshForRead(input.refresh);
     await this.referenceDataService.ensureTagsFresh(this.maxStaleMs);
 
     let resolvedTagId = input.tagId;
@@ -404,6 +399,7 @@ export class TransactionToolService {
       total: page.total,
       nextCursor: page.nextCursor,
       items: await this.withAccountNames(page.items),
+      ...warning,
     };
   }
 
@@ -419,13 +415,14 @@ export class TransactionToolService {
       await this.referenceDataService.ensureCategoriesFresh(this.maxStaleMs);
     }
 
+    const warning = await this.refreshForRead();
     const suggestions = this.db.suggestCategoriesForMerchant({
       merchant: input.merchant,
       limit: input.limit,
       matchMode: input.matchMode,
     });
 
-    return { suggestions };
+    return { suggestions, ...warning };
   }
 
   /**
@@ -454,13 +451,25 @@ export class TransactionToolService {
     });
   }
 
-  private async maybeRefresh(forceRefresh: boolean): Promise<void> {
-    if (forceRefresh) {
-      await this.syncService.syncIncremental();
-      return;
+  /**
+   * Sync before a read. If Simplifi is unreachable but there is a complete cache, serve it with an
+   * explicit warning; with no complete cache, fail rather than return misleadingly empty results.
+   * Writes call ensureFresh directly, since they must not be based on stale data.
+   */
+  private async refreshForRead(force = false): Promise<{ warning?: string }> {
+    try {
+      if (force) {
+        await this.syncService.syncIncremental();
+      } else {
+        await this.syncService.ensureFresh(this.maxStaleMs);
+      }
+      return {};
+    } catch (error) {
+      const { lastFullSyncAt, lastSyncAt } = this.db.getSyncState();
+      if (!lastFullSyncAt) throw error;
+      const reason = error instanceof Error ? error.message : String(error);
+      return { warning: `Sync failed; showing cached data last synced at ${lastSyncAt}. Reason: ${reason}` };
     }
-
-    await this.syncService.ensureFresh(this.maxStaleMs);
   }
 
   private toQuery(input: {
@@ -472,6 +481,7 @@ export class TransactionToolService {
     minAmount?: number;
     maxAmount?: number;
     includeDeleted?: boolean;
+    includeScheduled?: boolean;
   }): TransactionQuery {
     return {
       limit: Math.min(Math.max(input.limit ?? 50, 1), 200),
@@ -482,6 +492,7 @@ export class TransactionToolService {
       minAmount: input.minAmount,
       maxAmount: input.maxAmount,
       includeDeleted: input.includeDeleted,
+      includeScheduled: input.includeScheduled,
     };
   }
 

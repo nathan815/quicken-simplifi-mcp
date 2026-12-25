@@ -1,6 +1,7 @@
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
 
+import { isIsoDate } from "../utils.js";
 import { TransactionToolService } from "../services/transaction-tool-service.js";
 
 function toToolResponse(payload: unknown): { content: Array<{ type: "text"; text: string }> } {
@@ -8,6 +9,13 @@ function toToolResponse(payload: unknown): { content: Array<{ type: "text"; text
     content: [{ type: "text", text: JSON.stringify(payload, null, 2) }],
   };
 }
+
+const isoDate = z.string().refine(isIsoDate, "Must be a real date in YYYY-MM-DD format").describe("YYYY-MM-DD");
+
+const includeScheduled = z
+  .boolean()
+  .optional()
+  .describe("Include upcoming scheduled bills/subscriptions that have not happened yet (default false).");
 
 export function createMcpServer(
   toolService: TransactionToolService,
@@ -33,11 +41,12 @@ export function createMcpServer(
       limit: z.coerce.number().int().min(1).max(200).optional(),
       cursor: z.string().optional(),
       accountId: z.string().optional(),
-      dateFrom: z.string().optional(),
-      dateTo: z.string().optional(),
+      dateFrom: isoDate.optional(),
+      dateTo: isoDate.optional(),
       minAmount: z.number().optional(),
       maxAmount: z.number().optional(),
       includeDeleted: z.boolean().optional(),
+      includeScheduled,
       refresh: z.boolean().optional(),
     },
     (input) => toolService.listTransactions(input),
@@ -51,11 +60,12 @@ export function createMcpServer(
       limit: z.coerce.number().int().min(1).max(200).optional(),
       cursor: z.string().optional(),
       accountId: z.string().optional(),
-      dateFrom: z.string().optional(),
-      dateTo: z.string().optional(),
+      dateFrom: isoDate.optional(),
+      dateTo: isoDate.optional(),
       minAmount: z.number().optional(),
       maxAmount: z.number().optional(),
       includeDeleted: z.boolean().optional(),
+      includeScheduled,
       refresh: z.boolean().optional(),
     },
     (input) => toolService.searchTransactions(input),
@@ -86,7 +96,7 @@ export function createMcpServer(
     "Create a new transaction in a Simplifi account (e.g. a manual account). Amount is signed (negative = money out). Returns the new transaction id.",
     {
       accountId: z.string().min(1),
-      date: z.string().regex(/^\d{4}-\d{2}-\d{2}$/, "YYYY-MM-DD"),
+      date: isoDate,
       amount: z.number(),
       payee: z.string().trim().min(1),
       memo: z.string().optional(),
@@ -118,16 +128,17 @@ export function createMcpServer(
 
   tool(
     "list_uncategorized_transactions",
-    "List transactions that look uncategorized (coa.type=UNCATEGORIZED or coa.id=0).",
+    "List transactions that look uncategorized (coa.type=UNCATEGORIZED or coa.id=0). Investment activity is excluded.",
     {
       limit: z.coerce.number().int().min(1).max(200).optional(),
       cursor: z.string().optional(),
       accountId: z.string().optional(),
-      dateFrom: z.string().optional(),
-      dateTo: z.string().optional(),
+      dateFrom: isoDate.optional(),
+      dateTo: isoDate.optional(),
       minAmount: z.number().optional(),
       maxAmount: z.number().optional(),
       includeDeleted: z.boolean().optional(),
+      includeScheduled,
       refresh: z.boolean().optional(),
     },
     (input) => toolService.listUncategorizedTransactions(input),
@@ -254,11 +265,12 @@ export function createMcpServer(
       limit: z.coerce.number().int().min(1).max(200).optional(),
       cursor: z.string().optional(),
       accountId: z.string().optional(),
-      dateFrom: z.string().optional(),
-      dateTo: z.string().optional(),
+      dateFrom: isoDate.optional(),
+      dateTo: isoDate.optional(),
       minAmount: z.number().optional(),
       maxAmount: z.number().optional(),
       includeDeleted: z.boolean().optional(),
+      includeScheduled,
       refresh: z.boolean().optional(),
     },
     (input) => toolService.listTransactionsByTag(input),

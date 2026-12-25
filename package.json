@@ -10,6 +10,7 @@
     "dev": "tsx watch src/index.ts",
     "build": "tsc --pretty",
     "start": "node dist/index.js",
+    "test": "tsx --test test/*.test.ts",
     "check": "tsc --noEmit --pretty"
   },
   "engines": {

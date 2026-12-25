@@ -130,7 +130,10 @@ Inputs (all optional):
 - `minAmount`
 - `maxAmount`
 - `includeDeleted`
+- `includeScheduled` (default false; include upcoming scheduled bills/subscriptions that have not happened yet)
 - `refresh`
+
+If Simplifi cannot be reached, `list_transactions`, `search_transactions`, `get_transaction`, `list_uncategorized_transactions` and `search_merchants` return cached data with a `warning` field. If the first full sync has never completed, they return an error instead.
 
 ### `search_transactions`
 Inputs:
@@ -159,7 +162,7 @@ Sets `coa.type=CATEGORY` and `coa.id=<categoryId>` via `update_transaction`.
 ### `list_uncategorized_transactions`
 Inputs: same as `list_transactions`
 
-Returns transactions that appear uncategorized (typically `coa.type=UNCATEGORIZED` or `coa.id=0`).
+Returns transactions that appear uncategorized (typically `coa.type=UNCATEGORIZED` or `coa.id=0`). Investment activity such as dividends is excluded.
 
 ### `search_merchants`
 Inputs:
@@ -230,7 +233,7 @@ Returns the most common categories historically used for that merchant in your c
 ### `tag_transaction`
 Inputs:
 - `transactionId` (required)
-- `tagIds` (required string array — list of tag IDs to add)
+- `tagIds` (required string array — list of tag IDs to add; unknown IDs are rejected)
 
 Adds tags to a transaction without removing any existing tags. Use `list_tags` to get tag IDs first.
 

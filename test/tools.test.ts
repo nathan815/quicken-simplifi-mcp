@@ -11,6 +11,7 @@ import { DatabaseContext } from "../src/db/database.js";
 import { createMcpServer } from "../src/mcp/server.js";
 import { ReferenceDataService } from "../src/services/reference-data-service.js";
 import { TransactionToolService } from "../src/services/transaction-tool-service.js";
+import { SimplifiAuthService } from "../src/simplifi/auth-service.js";
 import { SyncService } from "../src/sync/sync-service.js";
 import { isIsoDate } from "../src/utils.js";
 
@@ -40,7 +41,9 @@ let offline: boolean;
 let transactions: any[];
 let accounts: any[];
 let tags: any[];
+let categories: any[];
 let sent: any[];
+let onUpdate: (id: string, payload: any) => Promise<any>;
 
 const page = (get: () => any[]) => async () => {
   if (offline) throw new Error("offline");
@@ -54,7 +57,9 @@ beforeEach(() => {
   transactions = [];
   accounts = [{ id: "card", name: "Card", type: "CREDIT" }];
   tags = [{ id: "t1", name: "Vacation" }];
+  categories = [{ id: "groceries", name: "Groceries" }];
   sent = [];
+  onUpdate = async (id) => ({ id });
   const client = {
     getEarliestDateOn: async () => {
       if (offline) throw new Error("offline");
@@ -63,9 +68,9 @@ beforeEach(() => {
     listTransactions: page(() => transactions),
     listAccounts: page(() => accounts),
     listTags: page(() => tags),
-    listCategories: page(() => [{ id: "groceries", name: "Groceries" }]),
+    listCategories: page(() => categories),
     createTransaction: async (payload: any) => (sent.push(payload), { id: "999" }),
-    updateTransaction: async (id: string, payload: any) => (sent.push(payload), { id }),
+    updateTransaction: async (id: string, payload: any) => (sent.push(payload), onUpdate(id, payload)),
   } as any;
   const config = { pageLimit: 5000 } as any;
   tools = new TransactionToolService(
@@ -204,5 +209,252 @@ test("MCP tools reject bad dates and expose includeScheduled", async () => {
   assert.match(rejected.content[0].text, /YYYY-MM-DD/);
   assert.equal(JSON.parse((await call({ includeScheduled: true })).content[0].text).total, 1);
   assert.equal(JSON.parse((await call({})).content[0].text).total, 0);
+  await client.close();
+});
+
+const uncategorized = { coa: { type: "UNCATEGORIZED", id: "0" } };
+
+test("results are compact by default and raw with verbose", async () => {
+  accounts.push({ id: "bank", name: "Bank", type: "BANK" });
+  transactions = [
+    tx("plain", { mlInferredPayee: "noise", cpData: { id: "x" }, memo: "", tags: [] }),
+    tx("full", { renamedPayee: "Shop", memo: "Note", tags: [{ id: "t1" }] }),
+    tx("transfer", { coa: { type: "ACCOUNT", id: "bank" } }),
+    tx("none", uncategorized),
+    tx("adjust", { coa: { type: "BALANCE_ADJUSTMENT", id: "2" } }),
+    tx("gone", { coa: { type: "CATEGORY", id: "missing" }, split: { items: [1] } }),
+    scheduled("s1"),
+  ];
+  const result = (await tools.listTransactions({ includeScheduled: true })) as any;
+  const byId = JSON.parse(JSON.stringify(Object.fromEntries(result.items.map((t: any) => [t.id, t]))));
+  const plain = {
+    id: "plain", date: "2026-12-01", payee: "Store", amount: -5, accountId: "card", accountName: "Card",
+    categoryId: "groceries", categoryName: "Groceries", state: "CLEARED",
+  };
+  assert.deepEqual(byId.plain, plain);
+  assert.deepEqual(byId.full, { ...plain, id: "full", payee: "Shop", memo: "Note", tags: [{ id: "t1", name: "Vacation" }] });
+  assert.equal(byId.transfer.categoryName, "[Transfer]");
+  assert.equal(byId.transfer.transferAccountName, "Bank");
+  assert.ok(!("categoryId" in byId.transfer));
+  assert.equal(byId.none.categoryName, "[Uncategorized]");
+  assert.equal(byId.adjust.categoryName, "[Balance adjustment]");
+  assert.equal(byId.gone.categoryName, "[Unknown category]");
+  assert.equal(byId.gone.split, true);
+  assert.equal(byId.s1.scheduled, true);
+
+  const raw = (await tools.getTransaction({ transactionId: "plain", verbose: true })) as any;
+  assert.deepEqual(raw.transaction, transactions[0]);
+});
+
+test("updates send only raw fields and reject compact ones", async () => {
+  transactions = [tx("1", { cpData: { id: "x" } })];
+  const result = (await tools.updateTransaction({ transactionId: "1", patch: { memo: "Hi" } })) as any;
+  assert.deepEqual(sent, [{ ...transactions[0], memo: "Hi" }]);
+  assert.equal(result.transaction.accountName, "Card");
+  await assert.rejects(
+    tools.updateTransaction({ transactionId: "1", patch: { categoryName: "Dining", accountName: "Card" } }),
+    /read-only fields.*accountName, categoryName/,
+  );
+  assert.equal(sent.length, 1);
+});
+
+test("filters: accounts, category tree, tag, merchant and state", async () => {
+  categories = [
+    { id: "food", name: "Food" },
+    { id: "dining", name: "Dining", parentId: "food" },
+    { id: "cafes", name: "Cafes", parentId: "dining" },
+  ];
+  transactions = [
+    tx("a", { accountId: "a1", coa: { type: "CATEGORY", id: "food" } }),
+    tx("b", { accountId: "a2", coa: { type: "CATEGORY", id: "cafes" }, state: "PENDING" }),
+    // A transfer whose account id happens to equal a category id.
+    tx("c", { accountId: "a3", coa: { type: "ACCOUNT", id: "food" }, renamedPayee: "Corner Shop", tags: [{ id: "t1" }] }),
+  ];
+  const cases: Array<[object, string[]]> = [
+    [{ accountIds: ["a1", "a2"] }, ["a", "b"]],
+    [{ accountId: "a3", accountIds: ["a1"] }, ["a", "c"]],
+    [{ accountId: "a1" }, ["a"]],
+    [{ categoryId: "food" }, ["a"]],
+    [{ categoryId: "food", includeSubcategories: true }, ["a", "b"]],
+    [{ tagId: "t1" }, ["c"]],
+    [{ tagName: "vacation" }, ["c"]],
+    [{ merchant: "corner" }, ["c"]],
+    [{ merchant: "store" }, ["a", "b"]],
+    [{ state: "pending" }, ["b"]],
+    [{ state: "PENDING", accountId: "a1" }, []],
+  ];
+  for (const [filter, expected] of cases) {
+    const label = JSON.stringify(filter);
+    assert.deepEqual(ids(await tools.listTransactions(filter)).sort(), expected, label);
+    assert.deepEqual(ids(await tools.searchTransactions({ query: "store", ...filter })).sort(), expected, label);
+  }
+  await assert.rejects(tools.listTransactions({ categoryId: "nope" }), /Unknown category id/);
+  await assert.rejects(tools.listTransactionsByTag({}), /tagId or tagName/);
+  assert.deepEqual(ids(await tools.listTransactionsByTag({ tagName: "Vacation" })), ["c"]);
+
+  transactions = transactions.map((t) => ({ ...t, ...uncategorized }));
+  const uncat = await tools.listUncategorizedTransactions({ accountIds: ["a1", "a2"], state: "PENDING", refresh: true });
+  assert.deepEqual(ids(uncat), ["b"]);
+});
+
+test("text searches treat % and _ literally", async () => {
+  transactions = [tx("1", { payee: "50% Off_Shop" }), tx("2", { payee: "500 OffXShop" }), tx("3", { payee: "Back\\slash" })];
+  tags.push({ id: "t2", name: "a_b" }, { id: "t3", name: "axb" });
+  assert.deepEqual(ids(await tools.searchTransactions({ query: "50% off" })), ["1"]);
+  assert.deepEqual(ids(await tools.searchTransactions({ query: "k\\s" })), ["3"]);
+  assert.deepEqual(ids(await tools.listTransactions({ merchant: "off_s" })), ["1"]);
+  assert.equal(((await tools.searchMerchants({ query: "_" })) as any).merchants.length, 1);
+  assert.deepEqual(((await tools.searchTags({ query: "a_b" })) as any).tags.map((t: any) => t.id), ["t2"]);
+});
+
+test("bulk update: dry run previews without writing, then apply writes and skips unchanged rows", async () => {
+  categories.push({ id: "dining", name: "Dining" });
+  tags.push({ id: "t2", name: "Work" });
+  transactions = [
+    tx("1", { ...uncategorized, tags: [{ id: "t1", name: "Vacation" }], cpData: { id: "x" } }),
+    tx("2", { coa: { type: "CATEGORY", id: "dining" }, tags: [{ id: "t2", name: "Work" }], memo: "Lunch" }),
+  ];
+  const input = { transactionIds: ["1", "2", "1"], categoryId: "dining", addTagIds: ["t2"], removeTagIds: ["t1"], memo: "Lunch" };
+
+  const preview = (await tools.bulkUpdateTransactions(input)) as any;
+  assert.equal(sent.length, 0);
+  assert.equal(preview.dryRun, true);
+  assert.deepEqual(preview.summary, { requested: 2, wouldChange: 1, unchanged: 1 });
+  assert.deepEqual(preview.unchangedIds, ["2"]);
+  assert.deepEqual(preview.changes[0].before, {
+    categoryName: "[Uncategorized]", tags: [{ id: "t1", name: "Vacation" }], memo: "",
+  });
+  assert.deepEqual(preview.changes[0].after, {
+    categoryId: "dining", categoryName: "Dining", tags: [{ id: "t2", name: "Work" }], memo: "Lunch",
+  });
+
+  const applied = (await tools.bulkUpdateTransactions({ ...input, apply: true })) as any;
+  assert.deepEqual(applied.results.map((r: any) => r.status), ["updated", "unchanged"]);
+  assert.deepEqual(sent, [
+    { ...transactions[0], coa: { type: "CATEGORY", id: "dining" }, tags: [{ id: "t2", name: "Work" }], memo: "Lunch" },
+  ]);
+
+  await tools.bulkUpdateTransactions({ ...input, apply: true });
+  assert.equal(sent.length, 1);
+});
+
+test("bulk update validates everything before writing", async () => {
+  categories.push({ id: "system", name: "System", isNotUserAssignable: true });
+  transactions = [
+    tx("ok"),
+    tx("deleted", { isDeleted: true }),
+    tx("transfer", { coa: { type: "ACCOUNT", id: "card" } }),
+    tx("split", { split: { items: [1] } }),
+    tx("broken", { payee: "" }),
+    scheduled("s1"),
+  ];
+  const bulk = (transactionIds: string[], change: object) =>
+    tools.bulkUpdateTransactions({ transactionIds, apply: true, ...change });
+  const groceries = { categoryId: "groceries" };
+
+  await assert.rejects(bulk(["ok", "nope", "deleted", "s1"], { categoryId: "bad", addTagIds: ["badtag"] }), (error: Error) => {
+    for (const part of [/transaction id\(s\): nope/, /deleted.*: deleted/, /scheduled.*: s1/, /category id.*: bad/, /tag id.*badtag/]) {
+      assert.match(error.message, part);
+    }
+    return true;
+  });
+  await assert.rejects(bulk(["ok"], { categoryId: "system" }), /cannot be assigned/);
+  await assert.rejects(bulk(["ok", "transfer"], groceries), /transfers.*: transfer/);
+  await assert.rejects(bulk(["ok", "split"], groceries), /split.*: split/);
+  await assert.rejects(bulk(["ok", "broken"], { memo: "x" }), /payee: broken/);
+  await assert.rejects(bulk(["ok"], { addTagIds: ["t1"], removeTagIds: ["t1"] }), /both/);
+  await assert.rejects(bulk(["ok"], { removeTagIds: ["badtag"] }), /unknown tag/);
+  await assert.rejects(bulk(["ok"], {}), /Nothing to change/);
+  await assert.rejects(bulk([], { memo: "x" }), /at least one/);
+  await assert.rejects(bulk(Array.from({ length: 101 }, (_, i) => String(i)), { memo: "x" }), /At most 100/);
+  assert.equal(sent.length, 0);
+});
+
+test("bulk update reports partial failures per row and can be retried", async () => {
+  transactions = ["1", "2", "3"].map((id) => tx(id));
+  onUpdate = async (id) => {
+    if (id === "2") throw new Error("status=500");
+    return id === "3" ? { id, status: "ODD", explanation: "not saved" } : { id };
+  };
+  const input = { transactionIds: ["1", "2", "3"], memo: "x", apply: true };
+  const first = (await tools.bulkUpdateTransactions(input)) as any;
+  assert.deepEqual(first.results.map((r: any) => r.status), ["updated", "failed", "unconfirmed"]);
+  assert.match(first.results[1].error, /500/);
+  assert.equal(first.results[2].response.explanation, "not saved");
+  assert.deepEqual(first.retryIds, ["2", "3"]);
+
+  sent = [];
+  onUpdate = async (id) => ({ id });
+  const second = (await tools.bulkUpdateTransactions(input)) as any;
+  assert.deepEqual(second.results.map((r: any) => r.status), ["unchanged", "updated", "updated"]);
+  assert.deepEqual(sent.map((t) => t.id).sort(), ["2", "3"]);
+  assert.equal(second.retryIds, undefined);
+});
+
+test("bulk update limits concurrency and stops when every write fails", async () => {
+  transactions = Array.from({ length: 30 }, (_, i) => tx(String(i)));
+  const transactionIds = transactions.map((t) => t.id);
+  let active = 0;
+  let peak = 0;
+  onUpdate = async (id) => {
+    peak = Math.max(peak, ++active);
+    await new Promise((resolve) => setTimeout(resolve, 1));
+    active -= 1;
+    return { id };
+  };
+  await tools.bulkUpdateTransactions({ transactionIds, memo: "x", apply: true });
+  assert.equal(sent.length, 30);
+  assert.equal(peak, 4);
+
+  sent = [];
+  onUpdate = async () => {
+    throw new Error("down");
+  };
+  const { summary } = (await tools.bulkUpdateTransactions({ transactionIds, memo: "y", apply: true })) as any;
+  assert.ok(sent.length < 10);
+  assert.equal(summary.failed, sent.length);
+  assert.equal(summary.failed + summary.notAttempted, 30);
+});
+
+test("concurrent requests share one token refresh", async () => {
+  const past = new Date(0).toISOString();
+  db.saveSimplifiTokens({ accessToken: "old", accessTokenExpiresAt: past, refreshToken: "r1" });
+  const auth = new SimplifiAuthService({} as any, db) as any;
+  let refreshes = 0;
+  auth.refreshToken = async () => {
+    refreshes += 1;
+    return { accessToken: "new", accessTokenExpiresAt: new Date(Date.now() + 3_600_000).toISOString(), refreshToken: "r2" };
+  };
+  assert.deepEqual(await Promise.all([auth.getAccessToken(), auth.getAccessToken()]), ["new", "new"]);
+  assert.equal(refreshes, 1);
+});
+
+test("MCP: annotations on every tool, single-line JSON, bulk defaults to a dry run", async () => {
+  transactions = [tx("1")];
+  const server = createMcpServer(tools, () => {});
+  const client = new Client({ name: "test", version: "0" });
+  const [a, b] = InMemoryTransport.createLinkedPair();
+  await Promise.all([server.connect(a), client.connect(b)]);
+
+  const listed = (await client.listTools()).tools;
+  for (const { name, annotations, inputSchema } of listed) {
+    assert.equal(typeof annotations?.readOnlyHint, "boolean", name);
+    if (!annotations!.readOnlyHint) {
+      assert.equal(typeof annotations!.destructiveHint, "boolean", name);
+      assert.equal(typeof annotations!.idempotentHint, "boolean", name);
+    }
+    for (const [param, schema] of Object.entries(inputSchema.properties ?? {})) {
+      assert.ok((schema as any).description, `${name}.${param}`);
+    }
+  }
+
+  const result = (await client.callTool({
+    name: "bulk_update_transactions",
+    arguments: { transactionIds: ["1"], memo: "x" },
+  })) as any;
+  const text = result.content[0].text;
+  assert.ok(!text.includes("\n"));
+  assert.equal(JSON.parse(text).dryRun, true);
+  assert.equal(sent.length, 0);
   await client.close();
 });

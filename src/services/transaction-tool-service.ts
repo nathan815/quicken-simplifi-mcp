@@ -1,33 +1,82 @@
 import { randomUUID } from "node:crypto";
 
 import { DatabaseContext, type TransactionQuery } from "../db/database.js";
-import type { Account, Tag, TagRef, Transaction, TransactionFilters } from "../types.js";
-import { deepMerge, isIsoDate } from "../utils.js";
+import type {
+  Account,
+  Tag,
+  TagRef,
+  Transaction,
+  TransactionFilters,
+  TransactionMutationResponse,
+  TransactionPage,
+} from "../types.js";
+import { deepMerge, isIsoDate, mapWithConcurrency } from "../utils.js";
 import { SimplifiClient } from "../simplifi/client.js";
 import { SyncService } from "../sync/sync-service.js";
+import {
+  assertNoDerivedFields,
+  compactTransaction,
+  describeCategory,
+  describeTags,
+  isPendingScheduled,
+  isSplit,
+  toNameMap,
+  type TransactionNames,
+} from "./compact-transaction.js";
 import { ReferenceDataService } from "./reference-data-service.js";
 
-export interface ListTransactionsInput extends TransactionFilters {
+export const MAX_BULK_UPDATE = 100;
+const BULK_CONCURRENCY = 4;
+/** Stop a batch after this many failures in a row: Simplifi is probably down or rejecting everything. */
+const BULK_MAX_CONSECUTIVE_FAILURES = 5;
+
+export interface VerboseInput {
+  /** Return the full raw Simplifi payload instead of the compact form. */
+  verbose?: boolean;
+}
+
+export interface ListTransactionsInput extends TransactionFilters, VerboseInput {
+  tagName?: string;
   limit?: number;
   cursor?: string;
   refresh?: boolean;
 }
 
-export interface SearchTransactionsInput extends TransactionFilters {
+export interface SearchTransactionsInput extends ListTransactionsInput {
   query: string;
-  limit?: number;
-  cursor?: string;
-  refresh?: boolean;
 }
 
-export interface GetTransactionInput {
+export interface GetTransactionInput extends VerboseInput {
   transactionId: string;
   refreshOnMiss?: boolean;
 }
 
-export interface UpdateTransactionInput {
+export interface UpdateTransactionInput extends VerboseInput {
   transactionId: string;
   patch: Record<string, unknown>;
+}
+
+export interface BulkUpdateInput {
+  transactionIds: string[];
+  categoryId?: string;
+  addTagIds?: string[];
+  removeTagIds?: string[];
+  memo?: string;
+  /** Nothing is written unless this is true. */
+  apply?: boolean;
+}
+
+interface BulkChanges {
+  categoryId?: string;
+  addTags: TagRef[];
+  removeTagIds: Set<string>;
+  memo?: string;
+}
+
+interface BulkRowResult {
+  id: string;
+  status: "updated" | "unchanged" | "unconfirmed" | "failed" | "not_attempted";
+  [key: string]: unknown;
 }
 
 export class TransactionToolService {
@@ -40,29 +89,26 @@ export class TransactionToolService {
   ) {}
 
   public async listTransactions(input: ListTransactionsInput): Promise<Record<string, unknown>> {
-    const warning = await this.refreshForRead(input.refresh);
-
-    const page = this.db.listTransactions(this.toQuery(input));
-    return {
-      total: page.total,
-      nextCursor: page.nextCursor,
-      items: await this.withAccountNames(page.items),
-      ...warning,
-    };
+    return this.listPage(input, (query) => this.db.listTransactions(query));
   }
 
   public async searchTransactions(input: SearchTransactionsInput): Promise<Record<string, unknown>> {
+    return this.listPage(input, (query) => this.db.searchTransactions({ ...query, searchTerm: input.query }));
+  }
+
+  private async listPage(
+    input: ListTransactionsInput,
+    run: (query: TransactionQuery) => TransactionPage,
+  ): Promise<Record<string, unknown>> {
     const warning = await this.refreshForRead(input.refresh);
+    const tagId = input.tagId || (input.tagName ? await this.findTagIdByName(input.tagName) : undefined);
+    if (input.categoryId) await this.assertCategoryKnown(input.categoryId);
 
-    const page = this.db.searchTransactions({
-      ...this.toQuery(input),
-      searchTerm: input.query,
-    });
-
+    const page = run({ ...input, tagId, limit: Math.min(Math.max(input.limit ?? 50, 1), 200) });
     return {
       total: page.total,
       nextCursor: page.nextCursor,
-      items: await this.withAccountNames(page.items),
+      items: await this.present(page.items, input.verbose),
       ...warning,
     };
   }
@@ -80,7 +126,7 @@ export class TransactionToolService {
       throw new Error(`Transaction ${input.transactionId} not found in cache`);
     }
 
-    return { transaction: (await this.withAccountNames([transaction]))[0], ...warning };
+    return { transaction: (await this.present([transaction], input.verbose))[0], ...warning };
   }
 
   public async updateTransaction(input: UpdateTransactionInput): Promise<Record<string, unknown>> {
@@ -96,6 +142,7 @@ export class TransactionToolService {
       throw new Error(`Transaction ${input.transactionId} not found in cache; cannot update`);
     }
 
+    assertNoDerivedFields(input.patch, baseline);
     const merged = deepMerge<Transaction>(baseline, input.patch);
     this.assertUpsertRequiredFields(merged);
 
@@ -107,7 +154,7 @@ export class TransactionToolService {
 
     return {
       mutation,
-      transaction: (await this.withAccountNames([merged]))[0],
+      transaction: (await this.present([merged], input.verbose))[0],
     };
   }
 
@@ -118,6 +165,7 @@ export class TransactionToolService {
     payee: string;
     memo?: string;
     categoryId?: string;
+    verbose?: boolean;
   }): Promise<Record<string, unknown>> {
     if (!isIsoDate(input.date)) {
       throw new Error("date must be a real date in YYYY-MM-DD format");
@@ -159,7 +207,7 @@ export class TransactionToolService {
     const created = { ...transaction, id };
     this.db.upsertTransactions([created]);
 
-    return { transactionId: id, mutation, transaction: created };
+    return { transactionId: id, mutation, transaction: (await this.present([created], input.verbose))[0] };
   }
 
   public async getAccount(input: { accountId?: string; name?: string; refresh?: boolean }): Promise<Record<string, unknown>> {
@@ -213,25 +261,18 @@ export class TransactionToolService {
     };
   }
 
-  public async categorizeTransaction(input: { transactionId: string; categoryId: string }): Promise<Record<string, unknown>> {
+  public async categorizeTransaction(input: { transactionId: string; categoryId: string } & VerboseInput): Promise<Record<string, unknown>> {
     return this.updateTransaction({
       transactionId: input.transactionId,
       patch: {
         coa: { type: "CATEGORY", id: input.categoryId },
       },
+      verbose: input.verbose,
     });
   }
 
   public async listUncategorizedTransactions(input: ListTransactionsInput): Promise<Record<string, unknown>> {
-    const warning = await this.refreshForRead(input.refresh);
-
-    const page = this.db.listUncategorizedTransactions(this.toQuery(input));
-    return {
-      total: page.total,
-      nextCursor: page.nextCursor,
-      items: await this.withAccountNames(page.items),
-      ...warning,
-    };
+    return this.listPage(input, (query) => this.db.listUncategorizedTransactions(query));
   }
 
   public async searchMerchants(input: { query: string; limit?: number; includeDeleted?: boolean }): Promise<Record<string, unknown>> {
@@ -298,7 +339,7 @@ export class TransactionToolService {
     return { tags };
   }
 
-  public async tagTransaction(input: { transactionId: string; tagIds: string[] }): Promise<Record<string, unknown>> {
+  public async tagTransaction(input: { transactionId: string; tagIds: string[] } & VerboseInput): Promise<Record<string, unknown>> {
     await this.syncService.ensureFresh(this.maxStaleMs);
 
     const current = this.db.getTransactionById(input.transactionId);
@@ -312,10 +353,11 @@ export class TransactionToolService {
     return this.updateTransaction({
       transactionId: input.transactionId,
       patch: { tags: [...(current.tags ?? []), ...newTagRefs] },
+      verbose: input.verbose,
     });
   }
 
-  public async untagTransaction(input: { transactionId: string; tagIds: string[] }): Promise<Record<string, unknown>> {
+  public async untagTransaction(input: { transactionId: string; tagIds: string[] } & VerboseInput): Promise<Record<string, unknown>> {
     await this.syncService.ensureFresh(this.maxStaleMs);
 
     const current = this.db.getTransactionById(input.transactionId);
@@ -329,22 +371,32 @@ export class TransactionToolService {
     return this.updateTransaction({
       transactionId: input.transactionId,
       patch: { tags: updatedTags },
+      verbose: input.verbose,
     });
   }
 
-  public async setTransactionTags(input: { transactionId: string; tagIds: string[] }): Promise<Record<string, unknown>> {
+  public async setTransactionTags(input: { transactionId: string; tagIds: string[] } & VerboseInput): Promise<Record<string, unknown>> {
     const tagRefs = await this.resolveTagRefs(input.tagIds);
 
     return this.updateTransaction({
       transactionId: input.transactionId,
       patch: { tags: tagRefs },
+      verbose: input.verbose,
     });
   }
 
   /** Look up tag names for ids, re-syncing once before rejecting ids that do not exist. */
   private async resolveTagRefs(tagIds: string[]): Promise<TagRef[]> {
+    const { refs, unknown } = await this.lookUpTags(tagIds);
+    if (unknown.length > 0) {
+      throw new Error(`Unknown tag id(s): ${unknown.join(", ")}; use list_tags to find valid ids`);
+    }
+    return refs;
+  }
+
+  private async lookUpTags(tagIds: string[]): Promise<{ refs: TagRef[]; unknown: string[] }> {
     const ids = [...new Set(tagIds)];
-    if (ids.length === 0) return [];
+    if (ids.length === 0) return { refs: [], unknown: [] };
 
     const loadTags = () => new Map<string, Tag>(this.db.listTags({}).map((t) => [t.id!, t]));
     await this.referenceDataService.ensureTagsFresh(this.maxStaleMs);
@@ -354,53 +406,247 @@ export class TransactionToolService {
       tags = loadTags();
     }
 
-    const unknown = ids.filter((id) => !tags.has(id));
-    if (unknown.length > 0) {
-      throw new Error(`Unknown tag id(s): ${unknown.join(", ")}; use list_tags to find valid ids`);
-    }
-    return ids.map((id) => ({ id, name: tags.get(id)!.name }));
+    return {
+      refs: ids.filter((id) => tags.has(id)).map((id) => ({ id, name: tags.get(id)!.name })),
+      unknown: ids.filter((id) => !tags.has(id)),
+    };
   }
 
-  public async setTransactionMemo(input: { transactionId: string; memo: string }): Promise<Record<string, unknown>> {
+  public async setTransactionMemo(input: { transactionId: string; memo: string } & VerboseInput): Promise<Record<string, unknown>> {
     return this.updateTransaction({
       transactionId: input.transactionId,
       patch: { memo: input.memo },
+      verbose: input.verbose,
     });
   }
 
-  public async listTransactionsByTag(
-    input: { tagId?: string; tagName?: string } & ListTransactionsInput,
-  ): Promise<Record<string, unknown>> {
-    const warning = await this.refreshForRead(input.refresh);
-    await this.referenceDataService.ensureTagsFresh(this.maxStaleMs);
-
-    let resolvedTagId = input.tagId;
-    if (!resolvedTagId && input.tagName) {
-      const requestedName = input.tagName.trim().toLowerCase();
-      const matches = this.db.listTags({}).filter((tag) => tag.name?.trim().toLowerCase() === requestedName);
-      if (matches.length === 0) {
-        throw new Error(`Tag not found: ${input.tagName}`);
-      }
-      if (matches.length > 1) {
-        throw new Error(`Multiple tags match the name: ${input.tagName}`);
-      }
-      if (!matches[0]!.id) {
-        throw new Error(`Tag not found: ${input.tagName}`);
-      }
-      resolvedTagId = matches[0]!.id;
-    }
-
-    if (!resolvedTagId) {
+  public async listTransactionsByTag(input: ListTransactionsInput): Promise<Record<string, unknown>> {
+    if (!input.tagId && !input.tagName) {
       throw new Error("Either tagId or tagName is required");
     }
+    return this.listTransactions(input);
+  }
 
-    const page = this.db.listTransactionsByTag({ ...this.toQuery(input), tagId: resolvedTagId });
+  private async findTagIdByName(tagName: string): Promise<string> {
+    const syncError = await this.referenceDataService.ensureTagsFresh(this.maxStaleMs).then(
+      () => undefined,
+      (error: unknown) => error,
+    );
+
+    const requestedName = tagName.trim().toLowerCase();
+    const matches = this.db.listTags({}).filter((tag) => tag.name?.trim().toLowerCase() === requestedName);
+    if (matches.length > 1) {
+      throw new Error(`Multiple tags match the name: ${tagName}`);
+    }
+    const id = matches[0]?.id;
+    if (!id) {
+      // A tag missing from a cache that could not be refreshed may still exist.
+      throw syncError ?? new Error(`Tag not found: ${tagName}`);
+    }
+    return id;
+  }
+
+  private async assertCategoryKnown(categoryId: string): Promise<void> {
+    if (this.db.getCategoryById(categoryId)) return;
+    await this.referenceDataService.syncCategories();
+    if (!this.db.getCategoryById(categoryId)) {
+      throw new Error(`Unknown category id: ${categoryId}; use search_categories to find a valid id`);
+    }
+  }
+
+  /**
+   * Set category, tags and/or memo on an explicit list of transactions. Every id is validated before
+   * anything is written. Re-running the same call is safe: rows already in the wanted state are skipped.
+   */
+  public async bulkUpdateTransactions(input: BulkUpdateInput): Promise<Record<string, unknown>> {
+    const ids = [...new Set(input.transactionIds)];
+    const addTagIds = input.addTagIds ?? [];
+    const removeTagIds = input.removeTagIds ?? [];
+    if (ids.length === 0) throw new Error("transactionIds must contain at least one id");
+    if (ids.length > MAX_BULK_UPDATE) {
+      throw new Error(`At most ${MAX_BULK_UPDATE} transactions per call; got ${ids.length}. Split them into batches.`);
+    }
+    if (!input.categoryId && input.memo === undefined && addTagIds.length + removeTagIds.length === 0) {
+      throw new Error("Nothing to change: pass categoryId, addTagIds, removeTagIds and/or memo");
+    }
+
+    await this.syncService.ensureFresh(this.maxStaleMs);
+    if (ids.some((id) => !this.db.getTransactionById(id))) {
+      await this.syncService.syncIncremental();
+    }
+
+    const { rows, changes } = await this.validateBulkUpdate(ids, input);
+    const names = await this.loadNames();
+    const planned = rows.map((row) => ({ row, merged: this.applyBulkChanges(row, changes) }));
+    const summary = { requested: ids.length };
+
+    if (!input.apply) {
+      const toChange = planned.flatMap(({ row, merged }) => (merged ? [{ row, merged }] : []));
+      return {
+        dryRun: true,
+        summary: { ...summary, wouldChange: toChange.length, unchanged: ids.length - toChange.length },
+        changes: toChange.map(({ row, merged }) => {
+          const { id, date, payee, amount, accountName } = compactTransaction(row, names);
+          return { id, date, payee, amount, accountName, ...this.describeBulkChange(row, merged, names) };
+        }),
+        unchangedIds: planned.filter(({ merged }) => !merged).map(({ row }) => row.id),
+        next: "Nothing was written. To write these changes, repeat the call with apply=true.",
+      };
+    }
+
+    let consecutiveFailures = 0;
+    const results = await mapWithConcurrency(ids, BULK_CONCURRENCY, async (id): Promise<BulkRowResult> => {
+      if (consecutiveFailures >= BULK_MAX_CONSECUTIVE_FAILURES) return { id, status: "not_attempted" };
+
+      let change: Record<string, unknown> = {};
+      try {
+        // Re-read just before writing: a background sync may have refreshed the row since validation.
+        const current = this.db.getTransactionById(id)!;
+        const merged = this.applyBulkChanges(current, changes);
+        if (!merged) return { id, status: "unchanged" };
+        change = this.describeBulkChange(current, merged, names);
+
+        const mutation = await this.simplifiClient.updateTransaction(id, merged);
+        consecutiveFailures = 0;
+        if (this.looksRejected(mutation)) {
+          // Leave the cache alone so a retry sends the row again and the next sync shows the truth.
+          return { id, status: "unconfirmed", ...change, response: this.mutationOutcome(mutation) };
+        }
+        this.db.upsertTransactions([merged]);
+        return { id, status: "updated", ...change, response: this.mutationOutcome(mutation) };
+      } catch (error) {
+        consecutiveFailures += 1;
+        const message = error instanceof Error ? error.message : String(error);
+        return { id, status: "failed", ...change, error: message.slice(0, 500) };
+      }
+    });
+
+    const withStatus = (...statuses: BulkRowResult["status"][]) =>
+      results.filter((r) => statuses.includes(r.status)).map((r) => r.id);
+    const retryIds = withStatus("unconfirmed", "failed", "not_attempted");
     return {
-      total: page.total,
-      nextCursor: page.nextCursor,
-      items: await this.withAccountNames(page.items),
-      ...warning,
+      dryRun: false,
+      summary: {
+        ...summary,
+        updated: withStatus("updated").length,
+        unchanged: withStatus("unchanged").length,
+        unconfirmed: withStatus("unconfirmed").length,
+        failed: withStatus("failed").length,
+        notAttempted: withStatus("not_attempted").length,
+      },
+      results,
+      ...(retryIds.length > 0
+        ? { retryIds, next: "Some rows were not confirmed as updated. It is safe to repeat the call with retryIds." }
+        : {}),
     };
+  }
+
+  /** Check everything first and report every problem at once, so a bad batch writes nothing. */
+  private async validateBulkUpdate(
+    ids: string[],
+    input: BulkUpdateInput,
+  ): Promise<{ rows: Transaction[]; changes: BulkChanges }> {
+    const problems: string[] = [];
+    const report = (problem: string, badIds: string[]) => {
+      if (badIds.length > 0) problems.push(`${problem}: ${badIds.join(", ")}`);
+    };
+
+    const found = ids.map((id) => ({ id, row: this.db.getTransactionById(id) }));
+    const rows = found.flatMap(({ row }) => (row ? [row] : []));
+    const rowIds = (matches: (row: Transaction) => boolean) => rows.filter(matches).map((row) => row.id);
+    report("unknown transaction id(s)", found.filter(({ row }) => !row).map(({ id }) => id));
+    report("deleted transaction(s)", rowIds((row) => row.isDeleted === true));
+    report("scheduled transaction(s) that have not happened yet", rowIds(isPendingScheduled));
+
+    if (input.categoryId) {
+      await this.referenceDataService.ensureCategoriesFresh(this.maxStaleMs);
+      if (!this.db.getCategoryById(input.categoryId)) await this.referenceDataService.syncCategories();
+      const category = this.db.getCategoryById(input.categoryId);
+      if (!category || category.isDeleted) {
+        report("unknown category id (use search_categories)", [input.categoryId]);
+      } else if (category.isNotUserAssignable) {
+        report("category cannot be assigned to transactions", [input.categoryId]);
+      }
+      report(
+        "transfers or balance adjustments, which cannot be given a category in bulk",
+        rowIds((row) => ["ACCOUNT", "BALANCE_ADJUSTMENT"].includes(row.coa?.type ?? "")),
+      );
+      report("split transaction(s), which cannot be given a category in bulk", rowIds(isSplit));
+    }
+
+    const addTagIds = [...new Set(input.addTagIds)];
+    const removeTagIds = new Set(input.removeTagIds);
+    report("tag id(s) in both addTagIds and removeTagIds", addTagIds.filter((id) => removeTagIds.has(id)));
+    const added = await this.lookUpTags(addTagIds);
+    // A tag deleted from Simplifi can still be on a transaction, and removing it is fine.
+    const tagsInUse = new Set(rows.flatMap((row) => (row.tags ?? []).map((tag) => tag.id)));
+    const removed = await this.lookUpTags([...removeTagIds].filter((id) => !tagsInUse.has(id)));
+    report("unknown tag id(s) (use list_tags)", [...added.unknown, ...removed.unknown]);
+
+    const changes: BulkChanges = {
+      categoryId: input.categoryId,
+      addTags: added.refs,
+      removeTagIds,
+      memo: input.memo,
+    };
+    for (const row of rows) {
+      const merged = this.applyBulkChanges(row, changes);
+      if (!merged) continue;
+      try {
+        this.assertUpsertRequiredFields(merged);
+      } catch (error) {
+        report(error instanceof Error ? error.message : String(error), [row.id]);
+      }
+    }
+
+    if (problems.length > 0) {
+      throw new Error(`Nothing was written. Fix these problems and try again: ${problems.join("; ")}`);
+    }
+    return { rows, changes };
+  }
+
+  /** The full transaction to send, or null if the row already matches. */
+  private applyBulkChanges(row: Transaction, changes: BulkChanges): Transaction | null {
+    const patch: Partial<Transaction> = {};
+
+    if (changes.categoryId && (row.coa?.type !== "CATEGORY" || row.coa.id !== changes.categoryId)) {
+      patch.coa = { type: "CATEGORY", id: changes.categoryId };
+    }
+    if (changes.memo !== undefined && changes.memo !== (row.memo ?? "")) {
+      patch.memo = changes.memo;
+    }
+
+    const tags = row.tags ?? [];
+    const kept = tags.filter((tag) => !changes.removeTagIds.has(tag.id));
+    const missing = changes.addTags.filter((tag) => !tags.some((existing) => existing.id === tag.id));
+    if (missing.length > 0 || kept.length < tags.length) {
+      patch.tags = [...kept, ...missing];
+    }
+
+    return Object.keys(patch).length > 0 ? deepMerge<Transaction>(row, patch) : null;
+  }
+
+  /** Before and after values of only the fields that differ. */
+  private describeBulkChange(row: Transaction, merged: Transaction, names: TransactionNames): Record<string, unknown> {
+    const describe = (transaction: Transaction) => ({
+      ...(row.coa !== merged.coa ? describeCategory(transaction, names) : {}),
+      ...(row.tags !== merged.tags ? { tags: describeTags(transaction, names) } : {}),
+      ...(row.memo !== merged.memo ? { memo: transaction.memo ?? "" } : {}),
+    });
+    return { before: describe(row), after: describe(merged) };
+  }
+
+  /**
+   * Simplifi can answer 2xx with a `status` and `explanation`, but its failure values are unknown.
+   * Treat any explanation, or a status that reads like a failure, as not confirmed.
+   */
+  private looksRejected(mutation: TransactionMutationResponse | undefined): boolean {
+    return Boolean(mutation?.explanation) || /fail|error|reject|invalid|denied|conflict/i.test(String(mutation?.status ?? ""));
+  }
+
+  private mutationOutcome(mutation: TransactionMutationResponse | undefined): Record<string, unknown> | undefined {
+    const { status, explanation } = mutation ?? {};
+    return status || explanation ? { status, explanation } : undefined;
   }
 
   public async suggestCategoriesForMerchant(input: {
@@ -425,30 +671,25 @@ export class TransactionToolService {
     return { suggestions, ...warning };
   }
 
-  /**
-   * Return copies of the transactions with a read-only `accountName` added, looked up from the
-   * cached accounts. Never mutates the originals: they are merged and sent back to Simplifi on
-   * update, and must not carry this derived field. A failed account sync must not break the
-   * transaction tools, so fall back to whatever is already cached.
-   */
-  private async withAccountNames(items: Transaction[]): Promise<Transaction[]> {
-    try {
-      await this.referenceDataService.ensureAccountsFresh(this.maxStaleMs);
-    } catch {
-      // Already logged by the reference data service.
-    }
+  /** Shape transactions for a tool response: compact by default, or the untouched raw payloads. */
+  private async present(items: Transaction[], verbose = false): Promise<unknown[]> {
+    if (verbose) return items;
+    const names = await this.loadNames();
+    return items.map((item) => compactTransaction(item, names));
+  }
 
-    const names = new Map<string, string>();
-    for (const account of this.db.listAccounts({})) {
-      if (typeof account.id === "string" && typeof account.name === "string") {
-        names.set(account.id, account.name);
-      }
-    }
-
-    return items.map((item) => {
-      const name = typeof item.accountId === "string" ? names.get(item.accountId) : undefined;
-      return name ? { ...item, accountName: name } : item;
-    });
+  /** Names are only labels, so a failed reference sync falls back to whatever is already cached. */
+  private async loadNames(): Promise<TransactionNames> {
+    await Promise.allSettled([
+      this.referenceDataService.ensureAccountsFresh(this.maxStaleMs),
+      this.referenceDataService.ensureCategoriesFresh(this.maxStaleMs),
+      this.referenceDataService.ensureTagsFresh(this.maxStaleMs),
+    ]);
+    return {
+      accounts: toNameMap(this.db.listAccounts({})),
+      categories: toNameMap(this.db.listCategories({})),
+      tags: toNameMap(this.db.listTags({})),
+    };
   }
 
   /**
@@ -470,30 +711,6 @@ export class TransactionToolService {
       const reason = error instanceof Error ? error.message : String(error);
       return { warning: `Sync failed; showing cached data last synced at ${lastSyncAt}. Reason: ${reason}` };
     }
-  }
-
-  private toQuery(input: {
-    limit?: number;
-    cursor?: string;
-    accountId?: string;
-    dateFrom?: string;
-    dateTo?: string;
-    minAmount?: number;
-    maxAmount?: number;
-    includeDeleted?: boolean;
-    includeScheduled?: boolean;
-  }): TransactionQuery {
-    return {
-      limit: Math.min(Math.max(input.limit ?? 50, 1), 200),
-      cursor: input.cursor,
-      accountId: input.accountId,
-      dateFrom: input.dateFrom,
-      dateTo: input.dateTo,
-      minAmount: input.minAmount,
-      maxAmount: input.maxAmount,
-      includeDeleted: input.includeDeleted,
-      includeScheduled: input.includeScheduled,
-    };
   }
 
   private assertUpsertRequiredFields(transaction: Transaction): void {

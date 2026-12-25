@@ -22,6 +22,11 @@ export function sha256Base64Url(value: string): string {
   return crypto.createHash("sha256").update(value).digest("base64url");
 }
 
+/** A `LIKE ? ESCAPE '\\'` pattern matching text that contains `term` literally (SQLite LIKE ignores ASCII case). */
+export function likeContains(term: string): string {
+  return `%${term.replace(/[\\%_]/g, "\\$&")}%`;
+}
+
 export function encodeCursor(offset: number): string {
   return Buffer.from(JSON.stringify({ offset }), "utf8").toString("base64url");
 }
@@ -42,6 +47,24 @@ export function decodeCursor(cursor?: string): number {
   }
 
   return 0;
+}
+
+/** Run `worker` over `items` with at most `limit` in flight. Results keep the input order. */
+export async function mapWithConcurrency<T, R>(
+  items: T[],
+  limit: number,
+  worker: (item: T) => Promise<R>,
+): Promise<R[]> {
+  const results = new Array<R>(items.length);
+  let next = 0;
+  const run = async () => {
+    while (next < items.length) {
+      const index = next++;
+      results[index] = await worker(items[index]!);
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(limit, items.length) }, run));
+  return results;
 }
 
 export function deepMerge<T>(target: T, patch: unknown): T {

@@ -157,6 +157,13 @@ export interface SyncState {
 
 export interface TransactionFilters {
   accountId?: string;
+  /** Combined with `accountId`: matches any of the accounts. */
+  accountIds?: string[];
+  categoryId?: string;
+  includeSubcategories?: boolean;
+  tagId?: string;
+  merchant?: string;
+  state?: string;
   dateFrom?: string;
   dateTo?: string;
   minAmount?: number;

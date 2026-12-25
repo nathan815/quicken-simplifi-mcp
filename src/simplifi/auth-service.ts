@@ -28,6 +28,7 @@ export type AttemptLoginResult =
 
 export class SimplifiAuthService {
   private readonly pendingMfaMap = new Map<string, PendingMfa>();
+  private activeTokenRequest: Promise<string> | null = null;
 
   public constructor(
     private readonly config: AppConfig["simplifi"],
@@ -35,7 +36,15 @@ export class SimplifiAuthService {
   ) {}
 
 
-  public async getAccessToken(): Promise<string> {
+  /** Shares one refresh between concurrent callers: racing on the same refresh token could end the session. */
+  public getAccessToken(): Promise<string> {
+    this.activeTokenRequest ??= this.loadAccessToken().finally(() => {
+      this.activeTokenRequest = null;
+    });
+    return this.activeTokenRequest;
+  }
+
+  private async loadAccessToken(): Promise<string> {
     const cached = this.db.getSimplifiTokens();
 
     if (cached && !isExpired(cached.accessTokenExpiresAt, AUTHORIZATION_SKEW_MS)) {

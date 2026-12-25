@@ -14,12 +14,15 @@ import type {
   TransactionFilters,
   TransactionPage,
 } from "../types.js";
-import { decodeCursor, encodeCursor, nowIso, sha256Base64Url } from "../utils.js";
+import { decodeCursor, encodeCursor, likeContains, nowIso, sha256Base64Url } from "../utils.js";
 
 // Upcoming bills/subscriptions Simplifi projects from a schedule (up to a year ahead). Once one
 // really posts, its source becomes SCHEDULED_TRANSACTION, which must stay visible.
 const NOT_PENDING_SCHEDULED =
   "COALESCE(json_extract(raw_json, '$.source'), '') <> 'SCHEDULED_TRANSACTION_PENDING'";
+
+// The name shown for a transaction; must match displayPayee() in services/compact-transaction.ts.
+const MERCHANT = "COALESCE(NULLIF(renamed_payee,''), NULLIF(payee,''), NULLIF(ml_inferred_payee,''))";
 
 export interface TransactionQuery extends TransactionFilters {
   cursor?: string;
@@ -64,7 +67,7 @@ export interface RefreshTokenRow {
   createdAt: string;
 }
 
-interface TransactionRow {
+interface RawJsonRow {
   raw_json: string;
 }
 
@@ -82,18 +85,6 @@ interface CoaSuggestionRow {
   coa_id: string | null;
   count: number;
   category_name: string | null;
-}
-
-interface CategoryRow {
-  raw_json: string;
-}
-
-interface TagRow {
-  raw_json: string;
-}
-
-interface AccountRow {
-  raw_json: string;
 }
 
 export interface ReferenceSyncState {
@@ -523,7 +514,7 @@ export class DatabaseContext {
   }
 
   public getTransactionById(id: string): Transaction | null {
-    const row = this.db.prepare(`SELECT raw_json FROM transactions WHERE id = ?`).get(id) as TransactionRow | undefined;
+    const row = this.db.prepare(`SELECT raw_json FROM transactions WHERE id = ?`).get(id) as RawJsonRow | undefined;
     if (!row) {
       return null;
     }
@@ -532,81 +523,72 @@ export class DatabaseContext {
   }
 
   public listTransactions(query: TransactionQuery): TransactionPage {
-    return this.queryTransactions({
-      query,
-      searchTerm: undefined,
-    });
+    return this.queryTransactions(query);
   }
 
   public listUncategorizedTransactions(query: TransactionQuery): TransactionPage {
-    return this.queryTransactions({
-      query,
-      searchTerm: undefined,
-      extraWhere: [
-        "(coa_type IS NULL OR UPPER(coa_type) = 'UNCATEGORIZED' OR coa_id = '0')",
-        // Dividends, trades etc. are never categorized in Simplifi.
-        "COALESCE(json_extract(raw_json, '$.type'), '') <> 'INVESTMENT'",
-      ],
-    });
+    return this.queryTransactions(query, [
+      "(coa_type IS NULL OR UPPER(coa_type) = 'UNCATEGORIZED' OR coa_id = '0')",
+      // Dividends, trades etc. are never categorized in Simplifi.
+      "COALESCE(json_extract(raw_json, '$.type'), '') <> 'INVESTMENT'",
+    ]);
   }
 
   public searchTransactions(query: TransactionQuery & { searchTerm: string }): TransactionPage {
-    return this.queryTransactions({
-      query,
-      searchTerm: query.searchTerm,
-    });
+    return this.queryTransactions(query);
   }
 
-  private queryTransactions(args: { query: TransactionQuery; searchTerm?: string; extraWhere?: string[] }): TransactionPage {
-    const offset = decodeCursor(args.query.cursor);
-    const limit = Math.min(Math.max(args.query.limit, 1), 200);
+  private queryTransactions(query: TransactionQuery & { searchTerm?: string }, extraWhere: string[] = []): TransactionPage {
+    const offset = decodeCursor(query.cursor);
+    const limit = Math.min(Math.max(query.limit, 1), 200);
 
-    const where: string[] = [];
+    const where: string[] = [...extraWhere];
     const values: unknown[] = [];
+    const add = (condition: string, ...params: unknown[]) => {
+      where.push(condition);
+      values.push(...params);
+    };
 
-    if (args.query.accountId) {
-      where.push("account_id = ?");
-      values.push(args.query.accountId);
-    }
-
-    if (args.query.dateFrom) {
-      where.push("posted_on >= ?");
-      values.push(args.query.dateFrom);
-    }
-
-    if (args.query.dateTo) {
-      where.push("posted_on <= ?");
-      values.push(args.query.dateTo);
-    }
-
-    if (typeof args.query.minAmount === "number") {
-      where.push("amount >= ?");
-      values.push(args.query.minAmount);
-    }
-
-    if (typeof args.query.maxAmount === "number") {
-      where.push("amount <= ?");
-      values.push(args.query.maxAmount);
-    }
-
-    if (!args.query.includeDeleted) {
-      where.push("is_deleted = 0");
-    }
-
-    if (!args.query.includeScheduled) {
-      where.push(NOT_PENDING_SCHEDULED);
-    }
-
-    if (args.extraWhere && args.extraWhere.length > 0) {
-      where.push(...args.extraWhere);
-    }
-
-    if (args.searchTerm && args.searchTerm.trim().length > 0) {
-      where.push(
-        `(LOWER(payee) LIKE ? OR LOWER(renamed_payee) LIKE ? OR LOWER(memo) LIKE ? OR LOWER(ml_inferred_payee) LIKE ?)`,
+    const accountIds = [...(query.accountIds ?? []), ...(query.accountId ? [query.accountId] : [])];
+    if (accountIds.length > 0) add(`account_id IN (${accountIds.map(() => "?").join(", ")})`, ...accountIds);
+    if (query.dateFrom) add("posted_on >= ?", query.dateFrom);
+    if (query.dateTo) add("posted_on <= ?", query.dateTo);
+    if (typeof query.minAmount === "number") add("amount >= ?", query.minAmount);
+    if (typeof query.maxAmount === "number") add("amount <= ?", query.maxAmount);
+    if (query.state) add("state = ? COLLATE NOCASE", query.state);
+    if (query.merchant) add(`${MERCHANT} LIKE ? ESCAPE '\\'`, likeContains(query.merchant));
+    if (query.categoryId) {
+      // coa_id is only a category id for CATEGORY rows; transfers hold an account id there.
+      add(
+        query.includeSubcategories
+          ? `coa_type = 'CATEGORY' AND coa_id IN (
+              WITH RECURSIVE tree(id) AS (
+                SELECT ? UNION SELECT categories.id FROM categories JOIN tree ON categories.parent_id = tree.id
+              ) SELECT id FROM tree
+            )`
+          : "coa_type = 'CATEGORY' AND coa_id = ?",
+        query.categoryId,
       );
-      const like = `%${args.searchTerm.toLowerCase()}%`;
-      values.push(like, like, like, like);
+    }
+    if (query.tagId) {
+      add(
+        `EXISTS (
+          SELECT 1 FROM json_each(transactions.raw_json, '$.tags') AS tag_item
+          WHERE json_extract(tag_item.value, '$.id') = ?
+        )`,
+        query.tagId,
+      );
+    }
+    if (!query.includeDeleted) add("is_deleted = 0");
+    if (!query.includeScheduled) add(NOT_PENDING_SCHEDULED);
+
+    const searchTerm = query.searchTerm;
+    if (searchTerm && searchTerm.trim().length > 0) {
+      const columns = ["payee", "renamed_payee", "memo", "ml_inferred_payee"];
+      add(
+        `(${columns.map((column) => `${column} LIKE ? ESCAPE '\\'`).join(" OR ")})`,
+        ...columns.map(() => likeContains(searchTerm)),
+      );
     }
 
     const whereClause = where.length > 0 ? `WHERE ${where.join(" AND ")}` : "";
@@ -622,7 +604,7 @@ export class DatabaseContext {
       LIMIT ? OFFSET ?
     `;
 
-    const rows = this.db.prepare(sql).all(...values, limit + 1, offset) as TransactionRow[];
+    const rows = this.db.prepare(sql).all(...values, limit + 1, offset) as RawJsonRow[];
     const hasNext = rows.length > limit;
     const items = rows.slice(0, limit).map((row) => JSON.parse(row.raw_json) as Transaction);
 
@@ -939,37 +921,21 @@ export class DatabaseContext {
   }
 
   public listCategories(query?: { search?: string; limit?: number }): Category[] {
+    return this.listReference<Category>("categories", query);
+  }
+
+  private listReference<T>(table: "categories" | "tags" | "accounts", query?: { search?: string; limit?: number }): T[] {
     const limit = Math.min(Math.max(query?.limit ?? 5000, 1), 5000);
     const search = query?.search?.trim();
 
-    const rows = (search
-      ? (this.db
-          .prepare(
-            `
-              SELECT raw_json
-              FROM categories
-              WHERE LOWER(name) LIKE ?
-              ORDER BY name ASC
-              LIMIT ?
-            `,
-          )
-          .all(`%${search.toLowerCase()}%`, limit) as CategoryRow[])
-      : (this.db
-          .prepare(
-            `
-              SELECT raw_json
-              FROM categories
-              ORDER BY name ASC
-              LIMIT ?
-            `,
-          )
-          .all(limit) as CategoryRow[]));
-
-    return rows.map((row) => JSON.parse(row.raw_json) as Category);
+    const rows = this.db
+      .prepare(`SELECT raw_json FROM ${table} ${search ? "WHERE name LIKE ? ESCAPE '\\'" : ""} ORDER BY name ASC LIMIT ?`)
+      .all(...(search ? [likeContains(search)] : []), limit) as RawJsonRow[];
+    return rows.map((row) => JSON.parse(row.raw_json) as T);
   }
 
   public getCategoryById(id: string): Category | null {
-    const row = this.db.prepare(`SELECT raw_json FROM categories WHERE id = ?`).get(id) as CategoryRow | undefined;
+    const row = this.db.prepare(`SELECT raw_json FROM categories WHERE id = ?`).get(id) as RawJsonRow | undefined;
     return row ? (JSON.parse(row.raw_json) as Category) : null;
   }
 
@@ -1025,33 +991,7 @@ export class DatabaseContext {
   }
 
   public listTags(query?: { search?: string; limit?: number }): Tag[] {
-    const limit = Math.min(Math.max(query?.limit ?? 5000, 1), 5000);
-    const search = query?.search?.trim();
-
-    const rows = (search
-      ? (this.db
-          .prepare(
-            `
-              SELECT raw_json
-              FROM tags
-              WHERE LOWER(name) LIKE ?
-              ORDER BY name ASC
-              LIMIT ?
-            `,
-          )
-          .all(`%${search.toLowerCase()}%`, limit) as TagRow[])
-      : (this.db
-          .prepare(
-            `
-              SELECT raw_json
-              FROM tags
-              ORDER BY name ASC
-              LIMIT ?
-            `,
-          )
-          .all(limit) as TagRow[]));
-
-    return rows.map((row) => JSON.parse(row.raw_json) as Tag);
+    return this.listReference<Tag>("tags", query);
   }
 
   public getAccountsLastSyncAt(): string | null {
@@ -1102,56 +1042,19 @@ export class DatabaseContext {
   }
 
   public listAccounts(query?: { limit?: number }): Account[] {
-    const limit = Math.min(Math.max(query?.limit ?? 5000, 1), 5000);
-    const rows = this.db
-      .prepare(`SELECT raw_json FROM accounts ORDER BY name ASC LIMIT ?`)
-      .all(limit) as AccountRow[];
-    return rows.map((row) => JSON.parse(row.raw_json) as Account);
-  }
-
-  public listTransactionsByTag(query: TransactionQuery & { tagId: string }): TransactionPage {
-    const offset = decodeCursor(query.cursor);
-    const limit = Math.min(Math.max(query.limit, 1), 200);
-
-    const where: string[] = [
-      `EXISTS (
-        SELECT 1 FROM json_each(transactions.raw_json, '$.tags') AS tag_item
-        WHERE json_extract(tag_item.value, '$.id') = ?
-      )`,
-    ];
-    const values: unknown[] = [query.tagId];
-
-    if (query.accountId) { where.push("account_id = ?"); values.push(query.accountId); }
-    if (query.dateFrom) { where.push("posted_on >= ?"); values.push(query.dateFrom); }
-    if (query.dateTo) { where.push("posted_on <= ?"); values.push(query.dateTo); }
-    if (typeof query.minAmount === "number") { where.push("amount >= ?"); values.push(query.minAmount); }
-    if (typeof query.maxAmount === "number") { where.push("amount <= ?"); values.push(query.maxAmount); }
-    if (!query.includeDeleted) { where.push("is_deleted = 0"); }
-    if (!query.includeScheduled) { where.push(NOT_PENDING_SCHEDULED); }
-
-    const whereClause = `WHERE ${where.join(" AND ")}`;
-    const total = (this.db.prepare(`SELECT COUNT(*) AS count FROM transactions ${whereClause}`).get(...values) as CountRow).count;
-
-    const rows = this.db
-      .prepare(`SELECT raw_json FROM transactions ${whereClause} ORDER BY posted_on DESC, id DESC LIMIT ? OFFSET ?`)
-      .all(...values, limit + 1, offset) as TransactionRow[];
-
-    const hasNext = rows.length > limit;
-    const items = rows.slice(0, limit).map((row) => JSON.parse(row.raw_json) as Transaction);
-    return { items, total, nextCursor: hasNext ? encodeCursor(offset + limit) : undefined };
+    return this.listReference<Account>("accounts", query);
   }
 
   public searchMerchants(query: { q: string; limit?: number; includeDeleted?: boolean }): Array<{ merchant: string; count: number }> {
-    const q = query.q.trim().toLowerCase();
     const limit = Math.min(Math.max(query.limit ?? 20, 1), 200);
 
     const values: unknown[] = [];
     const where: string[] = [
       "merchant IS NOT NULL",
       "merchant <> ''",
-      "LOWER(merchant) LIKE ?",
+      "merchant LIKE ? ESCAPE '\\'",
     ];
-    values.push(`%${q}%`);
+    values.push(likeContains(query.q.trim()));
 
     if (!query.includeDeleted) {
       where.push("is_deleted = 0");
@@ -1160,7 +1063,7 @@ export class DatabaseContext {
     const sql = `
       WITH base AS (
         SELECT
-          COALESCE(NULLIF(renamed_payee,''), NULLIF(payee,''), NULLIF(ml_inferred_payee,'')) AS merchant,
+          ${MERCHANT} AS merchant,
           is_deleted
         FROM transactions
         WHERE ${NOT_PENDING_SCHEDULED}
@@ -1183,16 +1086,16 @@ export class DatabaseContext {
     matchMode?: "exact" | "contains";
     includeDeleted?: boolean;
   }): Array<{ coaType: string; coaId: string; count: number; categoryName?: string }> {
-    const merchant = input.merchant.trim().toLowerCase();
+    const merchant = input.merchant.trim();
     const limit = Math.min(Math.max(input.limit ?? 5, 1), 20);
     const matchMode = input.matchMode ?? "exact";
 
     const predicate =
       matchMode === "contains"
-        ? "LOWER(merchant) LIKE ?"
-        : "LOWER(merchant) = ?";
+        ? "merchant LIKE ? ESCAPE '\\'"
+        : "merchant = ? COLLATE NOCASE";
 
-    const value = matchMode === "contains" ? `%${merchant}%` : merchant;
+    const value = matchMode === "contains" ? likeContains(merchant) : merchant;
 
     const where: string[] = [
       "merchant IS NOT NULL",
@@ -1209,7 +1112,7 @@ export class DatabaseContext {
     const sql = `
       WITH base AS (
         SELECT
-          COALESCE(NULLIF(renamed_payee,''), NULLIF(payee,''), NULLIF(ml_inferred_payee,'')) AS merchant,
+          ${MERCHANT} AS merchant,
           coa_type,
           coa_id,
           is_deleted

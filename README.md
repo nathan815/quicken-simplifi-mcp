@@ -21,6 +21,7 @@ It provides MCP tools:
 - `set_transaction_tags` — replace all tags on a transaction
 - `set_transaction_memo` — set or clear the memo/note on a transaction
 - `list_transactions_by_tag` — list transactions filtered by tag ID or name
+- `bulk_update_transactions` — preview, then apply, category/tag/memo changes to a list of transactions
 
 It includes:
 - local transaction cache (SQLite)
@@ -120,25 +121,51 @@ yarn start
 
 ## Tool Contracts
 
+All tools carry MCP annotations (`readOnlyHint`, and `destructiveHint` / `idempotentHint` on the ones that write), so clients can tell reads from writes.
+
+### Transaction output
+
+> **Changed default:** tools that return transactions used to return the full raw Simplifi payload, pretty-printed. They now return a compact form, and all tool output is single-line JSON. Pass `verbose: true` for the raw payload. The raw payload is exactly what Simplifi sent, so it no longer includes the added `accountName`.
+
+Compact transactions look like this:
+
+```json
+{"id":"1001","date":"2026-01-15","payee":"Example Store","amount":-12.5,"accountId":"a1","accountName":"Example Card","categoryId":"c1","categoryName":"Groceries","tags":[{"id":"t1","name":"Trip"}],"memo":"Snacks","state":"CLEARED"}
+```
+
+- Empty fields are left out.
+- `payee` is the renamed payee if there is one, otherwise the payee.
+- Without a real category, `categoryId` is absent and `categoryName` is a bracketed label: `[Transfer]` (with `transferAccountId` and `transferAccountName` for the other account), `[Uncategorized]`, `[Balance adjustment]` or `[Unknown category]`.
+- `scheduled: true` marks an upcoming entry that has not happened yet, `split: true` a split transaction and `isDeleted: true` a deleted one.
+- Compact-only fields cannot be written back; `update_transaction` rejects a patch that contains them.
+
+`verbose` is accepted by every tool that returns transactions, except `bulk_update_transactions`, which has its own output.
+
 ### `list_transactions`
 Inputs (all optional):
 - `limit` (1-200, default 50)
 - `cursor`
-- `accountId`
+- `accountId`, or `accountIds` for several accounts (if both are given, transactions in any of them match)
+- `categoryId`, plus `includeSubcategories` to also match child categories at any depth. Categories inside a split are not matched.
+- `tagId` or `tagName`
+- `merchant` (part of the payee, case-insensitive)
+- `state` (e.g. `CLEARED`, `PENDING`)
 - `dateFrom` (`YYYY-MM-DD`)
 - `dateTo` (`YYYY-MM-DD`)
-- `minAmount`
-- `maxAmount`
+- `minAmount` / `maxAmount` (signed; money out is negative)
 - `includeDeleted`
 - `includeScheduled` (default false; include upcoming scheduled bills/subscriptions that have not happened yet)
 - `refresh`
+- `verbose` (default false)
 
-If Simplifi cannot be reached, `list_transactions`, `search_transactions`, `get_transaction`, `list_uncategorized_transactions` and `search_merchants` return cached data with a `warning` field. If the first full sync has never completed, they return an error instead.
+If Simplifi cannot be reached, `list_transactions`, `search_transactions`, `get_transaction`, `list_uncategorized_transactions`, `list_transactions_by_tag` and `search_merchants` return cached data with a `warning` field. If the first full sync has never completed, they return an error instead.
 
 ### `search_transactions`
 Inputs:
 - `query` (required)
 - same optional filters as `list_transactions`
+
+`%` and `_` are matched literally, here and in the category, tag and merchant searches.
 
 ### `get_transaction`
 Inputs:
@@ -150,7 +177,7 @@ Inputs:
 - `transactionId` (required)
 - `patch` (required object)
 
-`update_transaction` merges `patch` into the cached transaction, validates required Simplifi upsert fields, sends `PUT /transactions/{transactionId}`, then resyncs.
+`update_transaction` merges `patch` into the cached transaction, validates required Simplifi upsert fields, sends `PUT /transactions/{transactionId}`, then updates the cached copy.
 
 ### `categorize_transaction`
 Inputs:
@@ -160,7 +187,7 @@ Inputs:
 Sets `coa.type=CATEGORY` and `coa.id=<categoryId>` via `update_transaction`.
 
 ### `list_uncategorized_transactions`
-Inputs: same as `list_transactions`
+Inputs: same as `list_transactions`, except `categoryId` and `includeSubcategories`
 
 Returns transactions that appear uncategorized (typically `coa.type=UNCATEGORIZED` or `coa.id=0`). Investment activity such as dividends is excluded.
 
@@ -177,7 +204,7 @@ Inputs:
 - `refresh` (optional)
 - `limit` (optional, 1-5000)
 
-Returns cached Simplifi accounts (id, name, type, balance, balanceAsOf) so the `accountId` on transactions can be mapped to an account name. Pass `refresh` for a live balance. Transaction results also include a read-only `accountName` field when the account is known.
+Returns cached Simplifi accounts (id, name, type, balance, balanceAsOf) so the `accountId` on transactions can be mapped to an account name. Pass `refresh` for a live balance.
 
 ### `get_account`
 Inputs:
@@ -260,6 +287,25 @@ Inputs:
 - same optional filters as `list_transactions`
 
 Returns transactions that have the specified tag applied. Uses SQLite `json_each` to query the tags array in cached JSON.
+
+### `bulk_update_transactions`
+Inputs:
+- `transactionIds` (required, 1-100 ids; filters are deliberately not accepted)
+- `categoryId`, `addTagIds`, `removeTagIds`, `memo` (at least one; `memo: ""` clears the memo)
+- `apply` (default false)
+
+Without `apply: true` this is a dry run: it returns `before` and `after` for each row that would change, and writes nothing.
+
+Everything is validated before the first write. The whole call is rejected, listing every problem, if it contains an unknown transaction, category or tag, a deleted transaction, or a scheduled entry that has not happened yet. Setting a category also rejects transfers, balance adjustments and split transactions; use `categorize_transaction` if you really mean to change one.
+
+When applying, up to 4 updates run at once and each row gets a `status`:
+- `updated`
+- `unchanged`: already in the wanted state, so nothing was sent
+- `unconfirmed`: Simplifi accepted the request but its response carried an explanation or a failure-like status
+- `failed`: see `error`
+- `not_attempted`: the batch stopped after 5 failures in a row
+
+`retryIds` lists the rows in the last three groups. Repeating the call with them is safe.
 
 ## Production Deployment
 

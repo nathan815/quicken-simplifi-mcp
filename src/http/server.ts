@@ -14,6 +14,7 @@ import { OAuthService, type AuthorizeRequest } from "../oauth/oauth-service.js";
 import { SimplifiAuthService } from "../simplifi/auth-service.js";
 import type { AttemptLoginResult } from "../simplifi/auth-service.js";
 import { SimplifiClient } from "../simplifi/client.js";
+import type { InsightsService } from "../services/insights-service.js";
 import { TransactionToolService } from "../services/transaction-tool-service.js";
 
 interface HttpServerDeps {
@@ -22,6 +23,7 @@ interface HttpServerDeps {
   simplifiAuthService: SimplifiAuthService;
   simplifiClient: SimplifiClient;
   toolService: TransactionToolService;
+  insightsService: InsightsService;
   isReady: () => boolean;
   initializeSync: () => Promise<unknown>;
   notifyActivity: () => void;
@@ -462,7 +464,7 @@ export async function startHttpServer(deps: HttpServerDeps): Promise<RunningHttp
 
     try {
       if (!transport) {
-        const mcpServer = createMcpServer(toolService, deps.notifyActivity);
+        const mcpServer = createMcpServer(toolService, deps.notifyActivity, deps.insightsService);
         transport = new StreamableHTTPServerTransport({
           sessionIdGenerator: () => randomUUID(),
           onsessioninitialized: (newSessionId: string) => {

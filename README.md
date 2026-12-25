@@ -21,6 +21,7 @@ It provides MCP tools:
 - `set_transaction_tags` — replace all tags on a transaction
 - `set_transaction_memo` — set or clear the memo/note on a transaction
 - `list_transactions_by_tag` — list transactions filtered by tag ID or name
+- `spending_summary`, `list_upcoming`, `list_subscriptions`, `net_worth`, `credit_card_status`, `find_anomalies`, `sync_status` — read-only summaries, see [Insight tools](#insight-tools)
 
 It includes:
 - local transaction cache (SQLite)
@@ -63,6 +64,7 @@ This keeps Simplifi credentials/tokens server-side only.
 - `src/http/server.ts`: HTTP server, OAuth endpoints, MCP transport
 - `src/mcp/server.ts`: MCP tool definitions
 - `src/services/transaction-tool-service.ts`: tool behavior
+- `src/mcp/insight-tools.ts`, `src/services/insights-service.ts`, `src/db/insights-queries.ts`: read-only summary tools
 - `src/simplifi/*`: Simplifi auth + API client
 - `src/sync/sync-service.ts`: sync orchestration
 - `src/db/database.ts`: SQLite schema + repository methods
@@ -260,6 +262,61 @@ Inputs:
 - same optional filters as `list_transactions`
 
 Returns transactions that have the specified tag applied. Uses SQLite `json_each` to query the tags array in cached JSON.
+
+## Insight Tools
+
+Read-only summaries computed from the local cache; they never change anything in Simplifi and are marked read-only for MCP clients. All inputs are optional. Except for `sync_status`, they refresh a stale cache first (`refresh` forces it), return cached data with a `warning` if Simplifi cannot be reached, and return an error if there is no complete cache yet.
+
+"Today" is the server's local date, so set `TZ` (e.g. `TZ=America/New_York`) if the server runs in UTC, as Docker does by default.
+
+### `spending_summary`
+Inputs:
+- `groupBy`: `category` (default), `merchant`, `month`, `account` or `tag`
+- `dateFrom`, `dateTo` (default: this month so far)
+- `accountIds` (string array)
+- `rollUpCategories` (group subcategories under their top-level category)
+- `compareToPrevious`
+- `includeExcludedFromReports` (default false)
+- `limit` (groups, 1-500, default 50; the rest are summed in `otherGroups`), `refresh`
+
+Covers every transaction in the range. How amounts are counted:
+- Left out, and listed under `excluded` with counts: deleted rows, upcoming scheduled entries, transfers, balance adjustments, investment activity, deleted or ignored accounts, and anything excluded from reports on the transaction, its category or its account.
+- `net` = `spending` - `refunds`. Money in counts as a refund only if its category is an expense category. Income categories go to `income`. Money in without a known category goes to `uncategorizedInflow`; neither reduces spending.
+- Bank-pending charges are included and also shown in `bankPendingIncluded`.
+- A transaction with several tags counts in full under each tag, so tag groups can add up to more than `totals`, which count it once. `multiTagged` shows how much is affected.
+- `compareToPrevious` moves a range that starts on the 1st back by whole months (June 1-15 compares with May 1-15) and any other range back by its own length. Groups that only existed before are included with `net: 0`. With `groupBy: month`, only period totals are compared.
+- Split transactions are counted as their cached row says; splits are not broken out.
+
+### `list_upcoming`
+Inputs: `days` (1-366, default 30), `accountIds`, `limit` (1-500, default 100), `refresh`
+
+Scheduled bills, income and transfers due from today, plus all overdue ones (`isOverdue`, `overdueDays`). Overdue entries have their own totals, and transfers are left out of `net`. Amounts are signed (negative = money out).
+
+### `list_subscriptions`
+Inputs: `kind` (`subscriptions` by default, `bills`, or `all` recurring charges), `accountIds`, `refresh`
+
+One row per recurring series with amount, next due date, cadence and estimated monthly and yearly cost. The cached data has no frequency field, so cadence is inferred from the gaps between dates; it is `unknown`, with no estimate, when there is nothing to measure. Only series with an upcoming or overdue scheduled entry are listed.
+
+### `net_worth`
+Inputs: `staleAfterDays` (default 7), `refresh`
+
+Assets, liabilities and net worth per currency (no conversion), a breakdown by account type with oldest and newest as-of dates, and each account. Closed, deleted and ignored accounts are skipped. `flags` marks missing balances (left out of totals), old balances, connection problems and unexpected signs. Accounts excluded from reports are counted but flagged.
+
+### `credit_card_status`
+Inputs: `staleAfterDays` (default 3), `refresh`
+
+Balance owed, limit, utilization, statement and connection health for each open credit account. Simplifi keeps showing a statement after it is paid, so `statement.status` (`due`, `paid`, `payment_made`, `due_date_passed`, `nothing_due`, `unknown`) is worked out from the last payment only. `connection.status` is `ok`, `stale`, `error`, `disconnected` or `manual`.
+
+### `find_anomalies`
+Inputs: `dateFrom`, `dateTo` (default: last 90 days), `accountIds`, `duplicateWindowDays` (default 3), `minIncreasePercent` (default 3), `minLargeCharge` (default 100), `limit` (per section, default 20), `refresh`
+
+Candidates to review, each with a `reason`:
+- `possibleDuplicates`: same merchant, account and amount within the window. Amounts that repeat often are ranked last.
+- `priceIncreases`: a recurring charge that rose after 2-3 stable charges, or whose next scheduled charge is higher. Bills that always vary are skipped, and yearly charges usually have too little history.
+- `largeCharges`: at least 3x the merchant's median (4+ earlier charges) or 5x the category's (10+), and above every earlier charge.
+
+### `sync_status`
+No inputs. Health, last successful sync, last error, cache counts, and the age of accounts, categories and tags. Works when Simplifi is unreachable and never starts a sync.
 
 ## Production Deployment
 

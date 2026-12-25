@@ -1,6 +1,8 @@
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
 
+import type { InsightsService } from "../services/insights-service.js";
+import { registerInsightTools } from "./insight-tools.js";
 import { isIsoDate } from "../utils.js";
 import { TransactionToolService } from "../services/transaction-tool-service.js";
 
@@ -20,6 +22,7 @@ const includeScheduled = z
 export function createMcpServer(
   toolService: TransactionToolService,
   notifyActivity: () => void,
+  insights?: InsightsService,
 ): McpServer {
   const server = new McpServer({
     name: "quicken-simplifi-mcp",
@@ -287,6 +290,8 @@ export function createMcpServer(
     },
     (input) => toolService.suggestCategoriesForMerchant(input),
   );
+
+  if (insights) registerInsightTools(server, insights, notifyActivity);
 
   return server;
 }

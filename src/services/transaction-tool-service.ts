@@ -456,7 +456,7 @@ export class TransactionToolService {
    * explicit warning; with no complete cache, fail rather than return misleadingly empty results.
    * Writes call ensureFresh directly, since they must not be based on stale data.
    */
-  private async refreshForRead(force = false): Promise<{ warning?: string }> {
+  public async refreshForRead(force = false): Promise<{ warning?: string }> {
     try {
       if (force) {
         await this.syncService.syncIncremental();

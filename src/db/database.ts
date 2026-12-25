@@ -120,6 +120,11 @@ export class DatabaseContext {
     this.db.close();
   }
 
+  /** Read-only query for modules that keep their own SQL (see insights-queries.ts). */
+  public selectAll<T = any>(sql: string, ...params: unknown[]): T[] {
+    return this.db.prepare(sql).all(...params) as T[];
+  }
+
   private migrate(): void {
     this.db.exec(`
       CREATE TABLE IF NOT EXISTS simplifi_tokens (

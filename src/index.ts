@@ -3,6 +3,7 @@ import { DatabaseContext } from "./db/database.js";
 import { startHttpServer } from "./http/server.js";
 import { logError, logInfo } from "./logger.js";
 import { OAuthService } from "./oauth/oauth-service.js";
+import { InsightsService } from "./services/insights-service.js";
 import { TransactionToolService } from "./services/transaction-tool-service.js";
 import { ReferenceDataService } from "./services/reference-data-service.js";
 import { SimplifiAuthService } from "./simplifi/auth-service.js";
@@ -40,12 +41,14 @@ async function main(): Promise<void> {
     referenceDataService,
     config.simplifi.maxStaleMs,
   );
+  const insightsService = new InsightsService(db, toolService, referenceDataService, config.simplifi.maxStaleMs);
   const httpServer = await startHttpServer({
     config,
     oauthService,
     simplifiAuthService,
     simplifiClient,
     toolService,
+    insightsService,
     isReady: () => db.getSimplifiTokens() !== null && Boolean(db.getSyncState().lastFullSyncAt),
     initializeSync: () => syncService.ensureInitialized(),
     notifyActivity: () => syncService.notifyActivity(),

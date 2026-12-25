@@ -162,6 +162,7 @@ export interface TransactionFilters {
   minAmount?: number;
   maxAmount?: number;
   includeDeleted?: boolean;
+  includeScheduled?: boolean;
 }
 
 export interface TransactionPage {

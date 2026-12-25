@@ -16,6 +16,11 @@ import type {
 } from "../types.js";
 import { decodeCursor, encodeCursor, nowIso, sha256Base64Url } from "../utils.js";
 
+// Upcoming bills/subscriptions Simplifi projects from a schedule (up to a year ahead). Once one
+// really posts, its source becomes SCHEDULED_TRANSACTION, which must stay visible.
+const NOT_PENDING_SCHEDULED =
+  "COALESCE(json_extract(raw_json, '$.source'), '') <> 'SCHEDULED_TRANSACTION_PENDING'";
+
 export interface TransactionQuery extends TransactionFilters {
   cursor?: string;
   limit: number;
@@ -537,7 +542,11 @@ export class DatabaseContext {
     return this.queryTransactions({
       query,
       searchTerm: undefined,
-      extraWhere: ["(coa_type IS NULL OR UPPER(coa_type) = 'UNCATEGORIZED' OR coa_id = '0')"],
+      extraWhere: [
+        "(coa_type IS NULL OR UPPER(coa_type) = 'UNCATEGORIZED' OR coa_id = '0')",
+        // Dividends, trades etc. are never categorized in Simplifi.
+        "COALESCE(json_extract(raw_json, '$.type'), '') <> 'INVESTMENT'",
+      ],
     });
   }
 
@@ -582,6 +591,10 @@ export class DatabaseContext {
 
     if (!args.query.includeDeleted) {
       where.push("is_deleted = 0");
+    }
+
+    if (!args.query.includeScheduled) {
+      where.push(NOT_PENDING_SCHEDULED);
     }
 
     if (args.extraWhere && args.extraWhere.length > 0) {
@@ -1114,6 +1127,7 @@ export class DatabaseContext {
     if (typeof query.minAmount === "number") { where.push("amount >= ?"); values.push(query.minAmount); }
     if (typeof query.maxAmount === "number") { where.push("amount <= ?"); values.push(query.maxAmount); }
     if (!query.includeDeleted) { where.push("is_deleted = 0"); }
+    if (!query.includeScheduled) { where.push(NOT_PENDING_SCHEDULED); }
 
     const whereClause = `WHERE ${where.join(" AND ")}`;
     const total = (this.db.prepare(`SELECT COUNT(*) AS count FROM transactions ${whereClause}`).get(...values) as CountRow).count;
@@ -1149,6 +1163,7 @@ export class DatabaseContext {
           COALESCE(NULLIF(renamed_payee,''), NULLIF(payee,''), NULLIF(ml_inferred_payee,'')) AS merchant,
           is_deleted
         FROM transactions
+        WHERE ${NOT_PENDING_SCHEDULED}
       )
       SELECT merchant, COUNT(*) AS count
       FROM base
@@ -1183,6 +1198,8 @@ export class DatabaseContext {
       "merchant IS NOT NULL",
       "merchant <> ''",
       predicate,
+      "UPPER(coa_type) <> 'UNCATEGORIZED'",
+      "coa_id <> '0'",
     ];
 
     if (!input.includeDeleted) {
@@ -1197,6 +1214,7 @@ export class DatabaseContext {
           coa_id,
           is_deleted
         FROM transactions
+        WHERE ${NOT_PENDING_SCHEDULED}
       ),
       grouped AS (
         SELECT coa_type, coa_id, COUNT(*) AS count

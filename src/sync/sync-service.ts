@@ -78,9 +78,10 @@ export class SyncService {
     return this.syncFull();
   }
 
+  /** `lastSyncAt` only advances on success, so a failed sync is retried rather than hidden. */
   public async ensureFresh(maxAgeMs: number): Promise<SyncResult> {
     const state = this.db.getSyncState();
-    if (!state.lastSyncAt) {
+    if (!state.lastFullSyncAt || !state.lastSyncAt) {
       return this.syncFull();
     }
 
@@ -157,7 +158,6 @@ export class SyncService {
       this.db.updateSyncState({
         syncStatus: "error",
         lastError: error instanceof Error ? error.message : String(error),
-        lastSyncAt: nowIso(),
       });
       throw error;
     }
@@ -211,7 +211,6 @@ export class SyncService {
       this.db.updateSyncState({
         syncStatus: "error",
         lastError: error instanceof Error ? error.message : String(error),
-        lastSyncAt: nowIso(),
       });
       throw error;
     }
